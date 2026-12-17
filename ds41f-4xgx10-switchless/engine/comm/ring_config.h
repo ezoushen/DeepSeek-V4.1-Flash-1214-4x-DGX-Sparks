@@ -17,6 +17,8 @@ struct RankAddr {
   std::string name;                // RANK<r>_NAME: the box's name in logs
   std::string hostname;            // RANK<r>_HOSTNAME: `hostname` on that box
   std::string ssh;                 // RANK<r>_SSH: how rank 0's scripts reach it (unused by the engine)
+  std::string next_dev[kDomains];  // optional per-rank override of NEXT_DEV<d>
+  std::string prev_dev[kDomains];  // optional per-rank override of PREV_DEV<d>
   std::string next_ip[kDomains];   // RANK<r>_NEXT_IP<d>: this rank's address on the link to rank+1
   std::string prev_ip[kDomains];   // RANK<r>_PREV_IP<d>: this rank's address on the link to rank-1
   // RANK<r>_WEIGHTS, _HASHMAP, _ENGRAM (the shards' directory), _SPILL, as written (fleet_path expands

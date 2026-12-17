@@ -59,6 +59,8 @@ Fleet read_fleet(const std::string& file) {
     keys[p + "HOSTNAME"] = &R.hostname;
     keys[p + "SSH"] = &R.ssh;
     for (int d = 0; d < kDomains; d++) {
+      keys[p + "NEXT_DEV" + std::to_string(d)] = &R.next_dev[d];
+      keys[p + "PREV_DEV" + std::to_string(d)] = &R.prev_dev[d];
       keys[p + "NEXT_IP" + std::to_string(d)] = &R.next_ip[d];
       keys[p + "PREV_IP" + std::to_string(d)] = &R.prev_ip[d];
     }
@@ -108,6 +110,8 @@ Fleet read_fleet(const std::string& file) {
     RankAddr& R = F.rank[r];
     const std::string p = "RANK" + std::to_string(r) + "_";
     for (int d = 0; d < kDomains; d++) {
+      if (R.next_dev[d].empty()) R.next_dev[d] = F.next_dev[d];
+      if (R.prev_dev[d].empty()) R.prev_dev[d] = F.prev_dev[d];
       need(p + "NEXT_IP" + std::to_string(d), R.next_ip[d]);
       need(p + "PREV_IP" + std::to_string(d), R.prev_ip[d]);
     }

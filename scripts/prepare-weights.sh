@@ -28,13 +28,19 @@ HOSTS=(local "$WORKER" "$WORKER2" "$WORKER3")
 
 mkdir -p "$CHECKPOINT_DIR" "$STAGING"
 
-log "Downloading/verifying $HF_REPO @ $HF_REVISION into $CHECKPOINT_DIR ..."
-if command -v hf >/dev/null 2>&1; then
-  hf download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
-elif command -v huggingface-cli >/dev/null 2>&1; then
-  huggingface-cli download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
+if [[ "${REUSE_CHECKPOINT:-0}" == 1 ]]; then
+  [[ -f "$CHECKPOINT_DIR/model.safetensors.index.json" && -f "$CHECKPOINT_DIR/tokenizer.json" ]] ||
+    fail E_WEIGHTS "REUSE_CHECKPOINT=1 needs a complete safetensors checkpoint at $CHECKPOINT_DIR"
+  log "Using local checkpoint at $CHECKPOINT_DIR ($HF_REVISION)"
 else
-  fail E_DEPS "Neither 'hf' nor 'huggingface-cli' found in PATH. Install huggingface_hub first."
+  log "Downloading/verifying $HF_REPO @ $HF_REVISION into $CHECKPOINT_DIR ..."
+  if command -v hf >/dev/null 2>&1; then
+    hf download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    huggingface-cli download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
+  else
+    fail E_DEPS "Neither 'hf' nor 'huggingface-cli' found in PATH. Install huggingface_hub first."
+  fi
 fi
 
 log "Planning tensor split and generating engram_hashmap.bin ..."
