@@ -2506,11 +2506,12 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if constexpr (DMR) {
       s_dmr = s0_dmr + (uint64_t)g_idx;
       sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
-      if (g_idx >= 3) {
-        if (tid == 0) {
-          const uint32_t need = (uint32_t)(g_idx - 2);
-          while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
-        }
+      // Follow ring.h's plain collective order. Local reuse alone (s - 3 consumed) lets a
+      // fast rank overwrite a peer's arrival flag before its wait_all sees that sequence.
+      // rs_consumed counts complete bands, so g_idx means s - 1 arrived and was reduced.
+      if (g_idx > 0) {
+        if (tid == 0)
+          while (ld_acq_gpu_u32(rs_consumed) < (uint32_t)g_idx) __nanosleep(32u);
         __syncthreads();
       }
     }

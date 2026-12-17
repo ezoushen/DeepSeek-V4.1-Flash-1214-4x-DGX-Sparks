@@ -12,9 +12,8 @@ export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Vision runs outside Mia's launcher, so reserve memory for it explicitly.
 export SESSION_MARGIN_GIB=4
-# Keep batched decoding. Interleaved prefill can stall all four ranks on long prompts.
 export SLOTS=16 BIG_SLOTS=16 COPY_DRAFTS=0
-export ENGINE_EXTRA_ARGS="--prefill-rows 4096 --weave-ms 0 --setenv DSGB10_PF_TOA=0"
+export ENGINE_EXTRA_ARGS="--prefill-rows 4096 --setenv DSGB10_PF_TOA=0"
 
 case "${1:-}" in
     start)
