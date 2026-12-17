@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+lane="$HOME/lanes/ds41f-ring"
+stage="$HOME/dsgb10/mia-tools"
+repo="$HOME/projects/mia-ds41f-1214"
+hub="$HOME/.cache/huggingface/hub"
+checkpoint="$hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"
+vision="$repo/ds41f-4xgx10-switchless/tools/vision"
+image=spark-ds41f:1214
+export PATH="/usr/local/cuda/bin:$PATH"
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Vision runs outside Mia's launcher, so reserve memory for it explicitly.
+export SESSION_MARGIN_GIB=4
+# Serialize GPU work while the 4-rank engine's mixed-load stall is unresolved.
+export SLOTS=1 BIG_SLOTS=1 COPY_DRAFTS=0
+export ENGINE_EXTRA_ARGS="--prefill-rows 4096 --setenv DSGB10_PF_TOA=0"
+
+case "${1:-}" in
+    start)
+        if [[ ${DRY_RUN:-0} == 1 ]]; then
+            exec env VISION=0 "$repo/start-switchless.sh"
+        fi
+        if ! docker container inspect gx10-mia-vision >/dev/null 2>&1; then
+            docker create --name gx10-mia-vision --network host --gpus all \
+                -e PYTHONPATH=/stage/vision-python -v "$stage:/stage:ro" \
+                -v "$vision:/vision:ro" -v "$hub:$hub:ro" --entrypoint python3 \
+                "$image" /vision/vision_encoder.py --model "$checkpoint" \
+                --host 127.0.0.1 --port 18950 --max-images 50
+        fi
+        docker start gx10-mia-vision
+        export FRONT_EXTRA_ARGS="--vision-addr 127.0.0.1:18950 --max-image-rows 55000 --max-image-rows-in-flight 55000"
+        VISION=0 "$repo/start-switchless.sh"
+        if ! docker container inspect gx10-mia-mediaware >/dev/null 2>&1; then
+            docker create --name gx10-mia-mediaware --restart unless-stopped --network host \
+                -v "$stage:/stage:ro" -v "$lane/mediaware-dc6d33b:/opt/mediaware:ro" \
+                -e PYTHONPATH=/stage:/opt/mediaware -e ASR_PRESET=whisper_tiny \
+                --entrypoint python3 "$image" -m uvicorn mia_gateway:app --host 0.0.0.0 --port 8000
+        fi
+        docker start gx10-mia-mediaware
+        curl --retry 5 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8000/v1/models >/dev/null
+        ;;
+    stop)
+        "$repo/stop.sh"
+        if [[ ${DRY_RUN:-0} != 1 ]]; then
+            for container in gx10-mia-mediaware gx10-mia-vision; do
+                if docker container inspect "$container" >/dev/null 2>&1; then
+                    docker stop "$container"
+                fi
+            done
+        fi
+        ;;
+    *)
+        printf 'Usage: %s start|stop\n' "$0" >&2
+        exit 2
+        ;;
+esac
