@@ -27,7 +27,7 @@ tools/gx10/deploy.sh              # or --build-only to stage & test without rest
 
 ## Managed Files in `tools/gx10/`
 
-- **`mia-lane.sh`**: Production lane launcher (`SESSION_MARGIN_GIB=3`, `SLOTS=16`, `COPY_DRAFTS=0`, `DSGB10_PF_TOA=1`, `--prefill-rows 8192 --weave-rows 1024 --weave-ms 100`, `--glp`, `--no-loop-guard`, remote `gx10-mia-vision` on `gx10-3` `100.127.247.2:18950`).
+- **`mia-lane.sh`**: Production lane launcher (`SESSION_MARGIN_GIB=4`, `SLOTS=16`, `COPY_DRAFTS=0`, `DSGB10_PF_TOA=1`, `--prefill-rows 8192 --weave-rows 1024 --weave-ms 100`, `--glp`, `--no-loop-guard`, remote `gx10-mia-vision` on `gx10-3` `100.127.247.2:18950` with `--cache-mb 256 --idle-unload-s 300`).
 - **`mia_gateway.py`**: Mediaware + OpenAI/Anthropic passthrough gateway on `:8000` (no model-ID rewriting).
 - **`local.sh`** & **`fleet-gx10.conf`**: Host-local cluster topology installed into `gx10-1:~/projects/mia-ds41f-1214/` by `deploy.sh`.
 - **`update.sh`** & **`deploy.sh`**: Repeatable upstream merge and remote build/test/deploy scripts.

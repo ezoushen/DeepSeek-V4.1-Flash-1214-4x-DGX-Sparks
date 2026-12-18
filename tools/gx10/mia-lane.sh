@@ -12,8 +12,8 @@ vision_port="18950"
 image=spark-ds41f:1214
 export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Vision runs on rank 3 (gx10-3 over CX7), freeing ~1 GiB on rank 0.
-export SESSION_MARGIN_GIB=3
+# Vision runs on rank 3 (gx10-3 over CX7); keep 4 GiB margin for vision/docling/crispasr bursts.
+export SESSION_MARGIN_GIB=4
 export SLOTS=16 BIG_SLOTS=16 COPY_DRAFTS=0
 export ENGINE_EXTRA_ARGS="--prefill-rows 8192 --weave-rows 1024 --weave-ms 100 --glp $glp_vector --glp-model deepseek-v4.1-flash-weightless"
 
@@ -34,7 +34,8 @@ case "${1:-}" in
                     -v \"\$HOME/dsgb10/mia-tools:/stage:ro\" \
                     -v \"\$HOME/.cache/huggingface/hub:\$HOME/.cache/huggingface/hub:ro\" \
                     --entrypoint python3 \"$image\" /stage/vision/vision_encoder.py \
-                    --model \"$checkpoint\" --host \"$vision_host\" --port \"$vision_port\" --max-images 50
+                    --model \"$checkpoint\" --host \"$vision_host\" --port \"$vision_port\" \
+                    --max-images 50 --cache-mb 256 --idle-unload-s 300
             fi
             docker start gx10-mia-vision
         "
