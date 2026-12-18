@@ -7,29 +7,38 @@ repo="$HOME/projects/mia-ds41f-1214"
 hub="$HOME/.cache/huggingface/hub"
 checkpoint="$hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"
 glp_vector="$hub/models--Mike7jaz--DeepSeek-V4.1-Flash-1214-abliterated-cyber-GLP-27-L11-37-a0.65/snapshots/2d1b99f192bb6952767f24bebb1342a8342276c6/glp.deepseek-v41-flash-1214-GLP-27-L11-37-a0.65.gguf"
-vision="$repo/ds41f-4xgx10-switchless/tools/vision"
+vision_host="100.127.247.2"
+vision_port="18950"
 image=spark-ds41f:1214
 export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Vision runs outside Mia's launcher, so reserve memory for it explicitly.
-export SESSION_MARGIN_GIB=4
+# Vision runs on rank 3 (gx10-3 over CX7), freeing ~1 GiB on rank 0.
+export SESSION_MARGIN_GIB=3
 export SLOTS=16 BIG_SLOTS=16 COPY_DRAFTS=0
-export ENGINE_EXTRA_ARGS="--prefill-rows 4096 --setenv DSGB10_PF_TOA=0 --glp $glp_vector --glp-model deepseek-v4.1-flash-weightless"
+export ENGINE_EXTRA_ARGS="--prefill-rows 8192 --weave-rows 1024 --weave-ms 100 --glp $glp_vector --glp-model deepseek-v4.1-flash-weightless"
 
 case "${1:-}" in
     start)
         if [[ ${DRY_RUN:-0} == 1 ]]; then
             exec env VISION=0 "$repo/start-switchless.sh"
         fi
-        if ! docker container inspect gx10-mia-vision >/dev/null 2>&1; then
-            docker create --name gx10-mia-vision --network host --gpus all \
-                -e PYTHONPATH=/stage/vision-python -v "$stage:/stage:ro" \
-                -v "$vision:/vision:ro" -v "$hub:$hub:ro" --entrypoint python3 \
-                "$image" /vision/vision_encoder.py --model "$checkpoint" \
-                --host 127.0.0.1 --port 18950 --max-images 50
+        # Ensure no stale local vision container remains on rank 0.
+        if docker container inspect gx10-mia-vision >/dev/null 2>&1; then
+            docker stop gx10-mia-vision >/dev/null 2>&1 || true
         fi
-        docker start gx10-mia-vision
-        export FRONT_EXTRA_ARGS="--vision-addr 127.0.0.1:18950 --max-image-rows 55000 --max-image-rows-in-flight 55000 --no-loop-guard"
+        ssh -o BatchMode=yes "$vision_host" "
+            set -euo pipefail
+            if ! docker container inspect gx10-mia-vision >/dev/null 2>&1; then
+                docker create --name gx10-mia-vision --network host --gpus all \
+                    -e PYTHONPATH=/stage/vision-python \
+                    -v \"\$HOME/dsgb10/mia-tools:/stage:ro\" \
+                    -v \"\$HOME/.cache/huggingface/hub:\$HOME/.cache/huggingface/hub:ro\" \
+                    --entrypoint python3 \"$image\" /stage/vision/vision_encoder.py \
+                    --model \"$checkpoint\" --host \"$vision_host\" --port \"$vision_port\" --max-images 50
+            fi
+            docker start gx10-mia-vision
+        "
+        export FRONT_EXTRA_ARGS="--vision-addr ${vision_host}:${vision_port} --max-image-rows 55000 --max-image-rows-in-flight 55000 --no-loop-guard"
         VISION=0 "$repo/start-switchless.sh"
         if ! docker container inspect gx10-mia-mediaware >/dev/null 2>&1; then
             docker create --name gx10-mia-mediaware --restart unless-stopped --network host \
@@ -48,6 +57,8 @@ case "${1:-}" in
                     docker stop "$container"
                 fi
             done
+            ssh -o BatchMode=yes "$vision_host" \
+                'if docker container inspect gx10-mia-vision >/dev/null 2>&1; then docker stop gx10-mia-vision; fi' || true
         fi
         ;;
     *)
