@@ -1,0 +1,11 @@
+WORKER=100.127.251.2
+WORKER2=192.168.100.216
+WORKER3=100.127.247.2
+FLEET_FILE="$HOME/projects/mia-ds41f-1214/fleet-gx10.conf"
+CHECKPOINT_DIR="$HOME/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"
+AUTO_DOWNLOAD=0
+OEA=off
+NON_BOS_GUARD=0
+PORT=18000
+LISTEN_ADDRS=127.0.0.1
+MODEL_NAME=deepseek-v4.1-flash
