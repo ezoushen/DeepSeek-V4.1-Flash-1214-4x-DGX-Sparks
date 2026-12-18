@@ -30,7 +30,6 @@ async def forward(scope, receive, send):
             return await JSONResponse({"error": {"message": "Expected JSON"}}, 400)(scope, receive, send)
         if not isinstance(data, dict) or data.get("model") not in (MODEL, ALIAS):
             return await JSONResponse({"error": {"message": "Unknown model"}}, 400)(scope, receive, send)
-        data["model"] = MODEL
     else:
         return await JSONResponse({"error": {"message": "Unknown endpoint"}}, 404)(scope, receive, send)
 
@@ -49,14 +48,14 @@ async def forward(scope, receive, send):
         try:
             if listing and reply.is_success:
                 catalog = json.loads(await reply.aread())
-                stock = catalog["data"][0]
-                alias = dict(stock, id=ALIAS, display_name=f"{MODEL} (stock alias)")
+                items = catalog.get("data", [])
                 if path == "/v1/models":
-                    catalog["data"].append(alias)
-                    catalog["last_id"] = ALIAS
-                else:
-                    catalog = alias if path.endswith(f"/{ALIAS}") else stock
-                return await JSONResponse(catalog)(scope, receive, send)
+                    return await JSONResponse(catalog)(scope, receive, send)
+                wanted = path.rsplit("/", 1)[-1]
+                for item in items:
+                    if item.get("id") == wanted:
+                        return await JSONResponse(item)(scope, receive, send)
+                return await JSONResponse({"error": {"message": f"Unknown model: {wanted}"}}, 404)(scope, receive, send)
             keep = {key: reply.headers[key] for key in (
                 "content-type", "retry-after", "x-request-id",
             ) if key in reply.headers}
