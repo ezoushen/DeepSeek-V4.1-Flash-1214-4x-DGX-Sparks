@@ -1540,7 +1540,7 @@ class Server {
     }
     if (best == reads_.end() || !pair_eligible(*best)) return reads_.end();
     if (best->slot == it1->slot || best->f.rq.h.session_id == it1->f.rq.h.session_id) return reads_.end();
-    if (best->f.rq.glp != it1->f.rq.glp) return reads_.end();
+    if (best->f.rq.profile != it1->f.rq.profile) return reads_.end();
     if (it1->n + best->n > 126) return reads_.end();
     return best;
   }
@@ -1625,7 +1625,7 @@ class Server {
     c.rows2 = owner_.rows2;
     c.handle2 = S2->h;
     c.sp2 = f2.sp;
-    c.glp = f1.rq.glp;
+    c.glp = (int32_t)f1.rq.profile;
     c.pf_lbeg = lbeg;
     c.pf_lend = lend;
     c.flags = (last_slice && !owner_.cancelled ? kPfSample : 0) |
