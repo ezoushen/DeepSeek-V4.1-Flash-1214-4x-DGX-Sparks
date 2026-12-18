@@ -29,7 +29,7 @@ case "${1:-}" in
                 --host 127.0.0.1 --port 18950 --max-images 50
         fi
         docker start gx10-mia-vision
-        export FRONT_EXTRA_ARGS="--vision-addr 127.0.0.1:18950 --max-image-rows 55000 --max-image-rows-in-flight 55000"
+        export FRONT_EXTRA_ARGS="--vision-addr 127.0.0.1:18950 --max-image-rows 55000 --max-image-rows-in-flight 55000 --no-loop-guard"
         VISION=0 "$repo/start-switchless.sh"
         if ! docker container inspect gx10-mia-mediaware >/dev/null 2>&1; then
             docker create --name gx10-mia-mediaware --restart unless-stopped --network host \
