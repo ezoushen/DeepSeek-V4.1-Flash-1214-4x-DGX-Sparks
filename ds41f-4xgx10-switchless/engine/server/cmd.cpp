@@ -152,6 +152,13 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
   return n;
 }
 
+void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1) {
+  if (c.flags & kPfFresh) m.prefill_fresh();
+  m.set_glp(c.glp);
+  m.prefill_pair(c.slot, c.rows, c.handle, (c.flags & kPfSample) ? &c.sp : nullptr, c.slot2, c.rows2, c.handle2,
+                 (c.flags & kPfSample2) ? &c.sp2 : nullptr, c.pf_lbeg, c.pf_lend, out0, out1);
+}
+
 uint64_t run_rows(model::Model& m, const Cmd& c) {
   uint64_t n;
   if (m.spec()) {  // the rows go into the draft module's windows too
@@ -817,7 +824,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo,
-                                       const OnBatchFlush& on_flush) {
+                                       const OnBatchFlush& on_flush, const OnBatchEarly& on_early) {
   constexpr int kD = model::ops::kDrafts;
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
@@ -1085,17 +1092,89 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     return !v || std::atoi(v) != 0;
   }();
   uint64_t prev_id = 0;
+  static const int gap_trace =
+      std::getenv("DSGB10_GAP_TRACE") ? std::atoi(std::getenv("DSGB10_GAP_TRACE")) : 0;
+  const bool gt_on = gap_trace && on && m.rank() == 0;
+  static double g_gt_prev_wait = 0.0;
+  static uint64_t g_gt_prev_step = 0;
+  static uint64_t g_gt_step = 0;
   int prev_R = 0;
   bool sw_exit = false;        // copy drafts: the entry leaves for the speculative loop after the step queued
   bool solo_pending = false;   // kBatchSolo: 1 survivor left while a step is queued; publish it before pausing
   bool pause_pending = false;  // kCtlPause: drain already-queued step productively before pausing survivors
+  const int vpub_mode = (m.rank() == 0) ? model::verified_publish() : 0;
+  static const double vpub_target_s = [] {
+    const char* v = std::getenv("DSGB10_VERIFIED_PUBLISH_T_MS");
+    if (!v || !*v) return 0.097;
+    const double ms = std::atof(v);
+    return (ms >= 50.0 && ms <= 200.0) ? ms * 1e-3 : 0.097;
+  }();
+  double vpub_prev_s = 0.0;
+  struct VPubRec {
+    uint64_t mid;
+    int S, R, Rb, acc, copy, max_steps, saw_ver;
+    double t_ver, t_fin;
+  };
+  std::vector<VPubRec> vpub_log;
+  if (vpub_mode == 1) vpub_log.reserve(256);
   for (int i = 0; !q.empty(); ++i) {
     const Step s = q.front();
     q.pop_front();
     wd.started = now_s();
+    double vp_t_ver = 0.0;
+    bool vp_saw_ver = false;
+    bool vp_did_early = false;
+    double vp_pub_s = 0.0;
+    if (vpub_mode == 1) {
+      while (!m.final_ready(s.id)) {
+        if (!vp_saw_ver && m.try_verified(s.id, nullptr)) {
+          vp_t_ver = now_s();
+          vp_saw_ver = true;
+        }
+      }
+    } else if (vpub_mode == 2 && on_early && !solo && c.max_steps == 0 && !s.copy && !pause_pending &&
+               vpub_prev_s > 0.0) {
+      int live_s = 0;
+      for (int k = 0; k < n; ++k)
+        if (s.on[k] && !ending[k]) ++live_s;
+      if (live_s >= 13) {
+      const double deadline = vpub_prev_s + vpub_target_s;
+      const model::SampleOut* vo = nullptr;
+      while (!m.final_ready(s.id)) {
+        if (!vp_saw_ver && m.try_verified(s.id, &vo)) {
+          vp_saw_ver = true;
+        }
+        if (vp_saw_ver && !vp_did_early && now_s() >= deadline) {
+          vp_did_early = true;
+          if ((vo->ctl & kCtlPause) == 0) {
+            bool any_sent = false;
+            for (int k = 0; k < n; ++k) {
+              if (!s.on[k] || ending[k] || e[k].sp.n_top != 0) continue;
+              if ((vo->ctl & (1u << e[k].slot)) != 0) continue;
+              const int r0 = vo->sess_row0[k], sr = vo->sess_step_rows[k], er = vo->sess_rows[k], p0 = vo->sess_pos0[k];
+              if (sr < 1 || er < 1 || er > sr || r0 < 0 || r0 + sr > vo->step_rows) continue;
+              if (p0 + er >= pos_end[k] || end[k].sampled + er >= e[k].max_new) continue;
+              bool ok = true;
+              for (int j = 0; j < er && ok; ++j) {
+                const auto& rr = vo->row[r0 + j];
+                if (rr.flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) ok = false;
+                for (int q2 = 0; ok && q2 < e[k].n_stop; ++q2)
+                  if (rr.token == e[k].stop[q2]) ok = false;
+              }
+              if (ok && on_early(s.id, k, *vo, r0, er)) any_sent = true;
+            }
+            if (any_sent) vp_pub_s = now_s();
+          }
+          break;  // now fall through to ordinary wait()
+        }
+      }
+      }
+    }
     const model::SampleOut& o = m.wait(s.id);
     wd.started = 0;
-    g_t_wait.push_back(now_s());
+    const double t_after_wait = now_s();
+    if (vpub_mode == 2) vpub_prev_s = vp_pub_s > 0.0 ? vp_pub_s : t_after_wait;
+    g_t_wait.push_back(t_after_wait);
     for (int k = 0; k < n; ++k) {  // each entry's next rows, the device's choice
       if (!s.on[k]) continue;
       nx[k].rows = o.next_srows[k], nx[k].pos0 = o.next_spos0[k];
@@ -1105,8 +1184,22 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     g_t_late.push_back(now_s());
     static const bool weave_timing =
         std::getenv("DSGB10_WEAVE_TIMING") && std::atoi(std::getenv("DSGB10_WEAVE_TIMING")) != 0;
-    if (i > 4 || (weave_timing && i >= 1))  // the step before (done; past wait): its GPU time by its rows
-      stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
+    const bool want_gpu = i > 4 || (weave_timing && i >= 1);
+    const float prev_gpu_ms = (want_gpu || (gt_on && i >= 1)) ? m.gpu_ms(prev_id) : -1.0f;
+    if (want_gpu)  // the step before (done; past wait): its GPU time by its rows
+      stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += prev_gpu_ms, ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
+    double gt_t_wait = 0.0, gt_t_late = 0.0, gt_dt_ms = -1.0;
+    int gt_emit_tot = 0, gt_sing = 0;
+    uint64_t gt_cur_step = 0;
+    if (gt_on) {
+      gt_cur_step = ++g_gt_step;
+      gt_t_wait = g_t_wait.back();
+      gt_t_late = g_t_late.back();
+      if (g_gt_prev_wait > 0.0 && (gt_t_wait - g_gt_prev_wait) <= 5.0) gt_dt_ms = (gt_t_wait - g_gt_prev_wait) * 1e3;
+      g_gt_prev_wait = gt_t_wait;
+    }
+    const int gt_prev_R = prev_R;
+    const uint64_t gt_prev_mid = prev_id;
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
     if (s.ema_eligible && s.launch_S >= 2) {
@@ -1184,6 +1277,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         for (int q2 = 0; !stop && q2 < e[k].n_stop; ++q2)
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
+      }
+      if (gt_on) {
+        gt_emit_tot += u;
+        if (u == 1) ++gt_sing;
       }
       if (on_flush) on_flush(k);
       const bool saw_pause = (o.ctl & kCtlPause) != 0;
@@ -1272,6 +1369,37 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         q.size() == 1 && fits())
       launch(false, true);
     g_t_launch.push_back(now_s());
+    if (gt_on && (gap_trace >= 2 || i == 0 || gt_dt_ms >= 90.0)) {
+      const double late_ms = (gt_t_late - gt_t_wait) * 1e3;
+      const double host_ms = (g_t_launch.back() - gt_t_wait) * 1e3;
+      std::fprintf(stderr,
+                   "GAP_TRACE sid=%llu psid=%llu mid=%llu pmid=%llu t=%.1f i=%d S=%d n=%d R=%d prevR=%d prevGpu=%.2f dt=%.2f late=%.2f host=%.2f emit=%d sing=%d\n",
+                   (unsigned long long)gt_cur_step, (unsigned long long)g_gt_prev_step, (unsigned long long)s.id,
+                   (unsigned long long)gt_prev_mid, gt_t_wait * 1e3, i, s.launch_S, n, o.step_rows, gt_prev_R,
+                   prev_gpu_ms, gt_dt_ms, late_ms, host_ms, gt_emit_tot, gt_sing);
+    }
+    if (vpub_mode == 1) {
+      int act_s = 0, acc_tot = 0;
+      for (int k = 0; k < n; ++k)
+        if (s.on[k]) { ++act_s; acc_tot += o.sess_rows[k]; }
+      const int rb = (o.step_rows <= model::kDecodeRows) ? o.step_rows : model::ops::spec_body_rows(o.step_rows);
+      vpub_log.push_back({s.id, act_s, o.step_rows, rb, acc_tot, s.copy ? 1 : 0, c.max_steps, vp_saw_ver ? 1 : 0,
+                          vp_t_ver, t_after_wait});
+    }
+    if (gt_on) g_gt_prev_step = gt_cur_step;
+  }
+  if (vpub_mode == 1 && !vpub_log.empty()) {
+    for (const auto& r : vpub_log) {
+      const double slack_ms = r.saw_ver ? (r.t_fin - r.t_ver) * 1e3 : -1.0;
+      std::fprintf(stderr, "VPUB mid=%llu S=%d R=%d Rb=%d acc=%d copy=%d ms=%d ver=%d tv=%.3f tf=%.3f slack=%.3f\n",
+                   (unsigned long long)r.mid, r.S, r.R, r.Rb, r.acc, r.copy, r.max_steps, r.saw_ver,
+                   r.t_ver * 1e3, r.t_fin * 1e3, slack_ms);
+    }
+  }
+  if (gt_on && stats.steps > 0) {
+    std::fprintf(stderr, "GAP_TRACE_END sid=%llu lastMid=%llu t=%.1f n=%d steps=%d lastR=%d lastGpu=%.2f\n",
+                 (unsigned long long)g_gt_prev_step, (unsigned long long)prev_id, now_s() * 1e3, n, stats.steps,
+                 prev_R, m.gpu_ms(prev_id));
   }
   m.use_slot(slot0);
   if (st) *st = stats;
@@ -1341,6 +1469,14 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       wd.started = now_s();
       const uint64_t n = run_prefill(m, c);
       if (n != ~0ull) m.wait(n);
+      m.drain();
+      wd.started = 0;
+    } else if (c.op == kCmdPrefillPair) {
+      wd.started = now_s();
+      uint64_t n0 = ~0ull, n1 = ~0ull;
+      run_prefill_pair(m, c, &n0, &n1);
+      if (n0 != ~0ull) m.wait(n0);
+      if (n1 != ~0ull) m.wait(n1);
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdRows) {

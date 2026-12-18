@@ -121,6 +121,44 @@ bool wide_ar2() {
 
 // DSGB10_AR_BULK=F[,A] (needs DSGB10_WIDE_AR): rows from which the FFN (F) and the attention (A)
 // all-reduce run as the bulk chain; unset: kDecodeRows + 1 for both (wide steps only, as before).
+// DSGB10_AR_FUSE_RS=mask: opt-in fused single-chunk FP32 RS -> BF16 AG -> hc_post/hc_pre (default 0, off).
+// Must match identically across all 4 ranks. Bit 1: narrow R=9..16; bit 2: wide R=17..28;
+// bit 4: reserved (narrow early_res removed due to STACK:8 spill); bit 8: wide early_res.
+int parse_strict_int_env(const char* name, int def_val) {
+  const char* e = getenv(name);
+  if (!e || !*e) return def_val;
+  char* end = nullptr;
+  errno = 0;
+  const long v = strtol(e, &end, 10);
+  if (errno != 0 || end == e || *end != '\0' || v < INT_MIN || v > INT_MAX)
+    die("%s=%s: expected base-10 integer", name, e);
+  return (int)v;
+}
+// DSGB10_ATTN_ELIDE=mask: short-context decode attention elision (default 31; 0 restores exact v13 path).
+// Bit 1: row-bounded reindex scan; bit 2: positions-only direct selection when all rows <= 512;
+// bit 4: early-exit empty compressed target splits; bit 8 (needs 4): elide empty po scratch writes/reads;
+// bit 16 (needs 4): also skip default window split 1 when pos < 64.
+int attn_elide() {
+  static const int m = [] {
+    const int v = parse_strict_int_env("DSGB10_ATTN_ELIDE", 127);
+    if ((v & ~127) != 0 || (((v & (8 | 16)) != 0) && (v & 4) == 0) ||
+        (((v & 32) != 0) && (v & 2) == 0) || (((v & 64) != 0) && (v & 32) == 0))
+      die("DSGB10_ATTN_ELIDE=%d: invalid mask (allowed 0..127; 8/16 require 4; 32 requires 2; 64 requires 32)", v);
+    if (v != 127) fprintf(stderr, "attn: DSGB10_ATTN_ELIDE=%d\n", v);
+    return v;
+  }();
+  return m;
+}
+int ar_fuse_rs() {
+  static const int m = [] {
+    const int v = parse_strict_int_env("DSGB10_AR_FUSE_RS", 2);
+    if ((v & ~11) != 0 || ((v & 8) != 0 && (v & 2) == 0))
+      die("DSGB10_AR_FUSE_RS=%d: invalid mask (allowed bits 1,2,8; bit 4 reserved; bit 8 requires bit 2)", v);
+    if (v != 2) fprintf(stderr, "comm: DSGB10_AR_FUSE_RS=%d\n", v);
+    return v;
+  }();
+  return m;
+}
 int ar_bulk_min(int attn) {
   static int m[3] = {0, kDecodeRows + 1, kDecodeRows + 1};
   if (!m[0]) {
@@ -159,12 +197,15 @@ int wide_mt() {
   static const int v = getenv("DSGB10_WIDE_EXACT_MT") ? atoi(getenv("DSGB10_WIDE_EXACT_MT")) : 1;
   return v == 2 ? 2 : 1;
 }
-// DSGB10_TARGET_MT2=bits (0..3): enable mt=2 in Model::Impl::attention for outer R<=8 (kLowRows):
-//   bit 1: final wo_b (R=1..8, local copy of c8 with wk=16)
-//   bit 2: final fused q_norm + wq_b (R=2..8, local copy of c8k with wk=8)
+// DSGB10_TARGET_MT2=bits (mask 227): geometry-specific mt=2 in Model::Impl::attention (all STACK:0, R<=32 guarded):
+//   bit 1:   wo_b (R=1..8, local copy of c8 with wk=16)
+//   bit 2:   fused q_norm + wq_b (R=2..8, local copy of c8k with wk=8)
+//   bit 32:  unfused wq_b (R=9..16, gemv_fp8_r16_mt2, G=1 MT=2 wk=8)
+//   bit 64:  wo_b (R=9..16, gemv_fp8_r16_mt2, G=1 MT=2 wk=16)
+//   bit 128: exact wide wq_b (R=17..32, G=2 MT=2 wk=8)
 int target_mt2() {
-  static const int v = getenv("DSGB10_TARGET_MT2") ? atoi(getenv("DSGB10_TARGET_MT2")) : 3;
-  return v & 3;
+  static const int v = getenv("DSGB10_TARGET_MT2") ? atoi(getenv("DSGB10_TARGET_MT2")) : 227;
+  return v & 227;
 }
 // exact: DSGB10_NORM_EXACT=1: the separate RMSNorm launches of a 9..64-row step (attn_norm, q_norm, ffn_norm) add each
 // row's squares in the order of the fused kernels a step of at most 8 rows runs (their thread count), so a row's normed
@@ -213,6 +254,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     l2s = dalloc<dsk::L2pfState>(1);
     dsk::l2pf_tune_env(rank);  // DSGB10_L2PF
   }
+  dsk::moe_init();
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
   for (auto& e : ev_join) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   c8k.tiled = c8.tiled = true;
@@ -336,6 +378,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   in_ctr = dalloc<uint32_t>(1);
   fb = dalloc<int32_t>(kMaxRows);
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
+  skip_ix_d = dalloc<uint8_t>(2);
+  CUDA_CHECK(cudaMemsetAsync(skip_ix_d, 0, 2, st));
+  ver_seq_h = halloc<VerSeq>(ops::kOutSlots);
+  std::memset(ver_seq_h, 0, sizeof(VerSeq) * ops::kOutSlots);
   ctl_h = halloc<uint32_t>(1);
   samp_ctr = dalloc<uint32_t>(1);
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
@@ -763,14 +809,14 @@ void Model::Impl::indexer(int L, int R, int ctx) {
     const float* wp = wproj + (size_t)r0 * kIdxHeads;
     if (reindex(L)) {
       attn::index_dense_blocks(iq, wp, pos_d + r0, rope_yarn, m, ratio, ik, pool + (size_t)r0 * kPoolBlocks, kPoolBlocks,
-                               keys, kstride, top, dense_scratch, true, st);
+                               keys, kstride, top, dense_scratch, true, st, -1, attn_elide());
       continue;
     }
     const attn::IndexSel ps = L == 20 ? attn::IndexSel{kPoolBlocks, pool + (size_t)r0 * kPoolBlocks,
                                                        poolkey + (size_t)r0 * kPoolBlocks, kPoolBlocks}
                                       : attn::IndexSel{};
     attn::index_dense(iq, wp, pos_d + r0, rope_yarn, m, ratio, ik, ctx / ratio, keys, kstride, bkeys, kstride / 8, top, ps,
-                      dense_scratch, true, st);
+                      dense_scratch, true, st, -1, attn_elide());
   }
 }
 
@@ -833,9 +879,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       attn::compressor_project_rows(U(y) + (size_t)r0 * kDim, cw, 0, kCompPart, pck + (size_t)r0 * kCompPart,
                                     pcs + (size_t)r0 * kCompPart, std::min(kDecodeRows, R - r0), true, st);
   }
+  const uint8_t* sk_ix = (mh_on && idx_src(L) && (attn_elide() & 32)) ? skip_ix_ptr(ratio_of(L)) : nullptr;
   if (idx_src(L)) {  // the indexer's head weights need only y
     fork(sb);
-    attn::gemv_bf16(U(y), R, kDim, U(w.ix_wproj), nullptr, kIdxHeads, kIdxHeads, wproj, nullptr, true, sb);
+    attn::gemv_bf16(U(y), R, kDim, U(w.ix_wproj), nullptr, kIdxHeads, kIdxHeads, wproj, nullptr, true, sb, sk_ix);
   }
   l2pf(2, L, R);
   join(sa);  // the mix partials
@@ -869,28 +916,34 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
       dsk::gemv_fp8_norm(qa + (size_t)r0 * kQLora, w.q_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, idx_src(L) ? 2 : 1,
-                         kQLora, c8k, st);
+                         kQLora, c8k, st, nullptr, nullptr, nullptr, sk_ix);
     }
   } else if ((wx & 65) == 65) {  // exact wide
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
-    dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    dsk::GemvCfg cw = c8k;
+    if ((target_mt2() & 128) && R > kDecodeRows && R <= 2 * kDecodeRows) cw.mt = 2;
+    dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cw, st, sk_ix);
   } else if (wx & 1) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
       dsk::gemv_fp8_multi(oq + (size_t)r0 * kQLora, os + (size_t)r0 * (kQLora / 32), std::min(kDecodeRows, R - r0), g,
-                          idx_src(L) ? 2 : 1, kQLora, c8k, st);
+                          idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);
     }
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
-    dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)
+      dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);
+    else
+      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);
   } else {
     dsk::GemvCfg cq = c8k;
     if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;
-    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
+    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, nullptr, nullptr, nullptr,
+                       sk_ix);
   }
   l2pf(3, L, R);
   join(sb);
@@ -904,7 +957,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int* tk = L < 2 ? nullptr : topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
   attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), 2 + kmax / 64,
-                    attn::AttnScratch{po, pml, kMaxSplits}, st, true);
+                    attn::AttnScratch{po, pml, kMaxSplits}, st, true, L < 2 ? 0 : ratio_of(kv_source(L)), attn_elide());
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
   if ((wx & 66) == 66) {  // exact wide: wo_a and wo_b with the 16-row kernels' sums, one read of the weights
@@ -930,9 +983,14 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
   } else {
     dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
-    dsk::GemvCfg cb = c8;
-    if ((target_mt2() & 1) && R >= 1 && R <= dsk::kLowRows) cb.mt = 2;
-    dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, cb, st);
+    if ((target_mt2() & 64) && R > dsk::kLowRows && R <= kDecodeRows) {
+      const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
+      dsk::gemv_fp8_r16_mt2(oq, os, R, &bseg, 1, kOPart, c8, st);
+    } else {
+      dsk::GemvCfg cb = c8;
+      if ((target_mt2() & 1) && R >= 1 && R <= dsk::kLowRows) cb.mt = 2;
+      dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, cb, st);
+    }
   }
   l2pf(4, L, R);
   join(sa);
@@ -981,7 +1039,8 @@ void Model::Impl::l2pf(int win, int L, int R) {
       {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterPart, s8(kDim, kInterPart)}}};
   fork(sc);
   const bool coll = win != 3;  // the attention's window has no collective to stop it
-  dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc);
+  const uint8_t* sk_ix = (mh_on && idx_src(L) && (attn_elide() & 64)) ? skip_ix_ptr(ratio_of(L)) : nullptr;
+  dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc, sk_ix);
 }
 
 // ---- FFN ----------------------------------------------------------------------------------------
@@ -1119,7 +1178,15 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
   const bool glp_ffn = glp_capture_on && glp.has_layer(L);
-  if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
+  const int fuse_rs = ar_fuse_rs();
+  const bool rs_elig = fuse_rs != 0 && wide_ar2() && R >= 9 && R <= 28 &&
+                       (size_t)R * kDim * 4 <= (size_t)(ch.cap & ~127u) &&
+                       ((R <= kDecodeRows && (fuse_rs & 1)) || (R > kDecodeRows && (fuse_rs & 2)));
+  if (rs_elig) {
+    const bool er = R <= kDecodeRows ? (fuse_rs & 4) != 0 : (fuse_rs & 8) != 0;
+    ops::allreduce_hc_rs(ch, ymoe, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, er, st);
+    if (glp_ffn) glp::ffn_post(x, next_pm, yraw, R, glp.dir(L), glp.alpha_d, glp.mean_streams, in_d->glp, st, true);
+  } else if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
     if (wide_ar2()) {
       comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
     } else {
@@ -1331,6 +1398,8 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   }
   n_done = std::max(n_done, n + 1);
   last_n = n;
+  // Invalidate this retired slot's verified-ready sequence before reuse (want - 1 != want + kOutSlots mod 2^32).
+  if (ver_seq_h) __atomic_store_n(&ver_seq_h[n % ops::kOutSlots].v, want - 1u, __ATOMIC_RELEASE);
   if (route_f) {
     RouteRec r;
     CUDA_CHECK(cudaMemcpy(&r, route_ring + n % kRouteRing, sizeof r, cudaMemcpyDeviceToHost));
@@ -1791,6 +1860,18 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
   d_->engram_late_rows(R, tokens, pos, slot);
 }
 const SampleOut& Model::wait(uint64_t n) { return d_->wait(n); }
+bool Model::try_verified(uint64_t n, const SampleOut** out) const {
+  if (!d_->ver_seq_h) return false;
+  const uint32_t want = (uint32_t)n + 1;
+  const uint32_t s = __atomic_load_n(&d_->ver_seq_h[n % ops::kOutSlots].v, __ATOMIC_ACQUIRE);
+  if (s != want) return false;
+  if (out) *out = &d_->out_h[n % ops::kOutSlots];
+  return true;
+}
+bool Model::final_ready(uint64_t n) const {
+  const uint32_t want = (uint32_t)n + 1;
+  return __atomic_load_n(&d_->out_h[n % ops::kOutSlots].seq, __ATOMIC_ACQUIRE) == want;
+}
 void Model::set_ctl(uint32_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }
 void Model::step(const Ctl& c, int32_t* sampled, Sink* sink) {
   Sampling sp;
@@ -1859,5 +1940,51 @@ bool Model::cert_stats(uint32_t out[8]) const {
 }
 int Model::rank() const { return d_->rank; }
 cudaStream_t Model::stream() const { return d_->st; }
+
+int pf_segment() {
+  static const int m = [] {
+    const int v = parse_strict_int_env("DSGB10_PF_SEGMENT", 2);
+    if (v != 0 && v != 2) die("DSGB10_PF_SEGMENT=%d: expected 0 or 2", v);
+    if (v != 2) fprintf(stderr, "prefill: DSGB10_PF_SEGMENT=%d\n", v);
+    return v;
+  }();
+  return m;
+}
+int verified_publish() {
+  static const int m = [] {
+    const int v = parse_strict_int_env("DSGB10_VERIFIED_PUBLISH", 2);
+    if (v < 0 || v > 2) die("DSGB10_VERIFIED_PUBLISH=%d: expected 0, 1, or 2", v);
+    if (v != 2) fprintf(stderr, "spec: DSGB10_VERIFIED_PUBLISH=%d\n", v);
+    return v;
+  }();
+  return m;
+}
+
+RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
+  RankConfig c{};
+  c.wide_ar = wide_ar() ? 1 : 0;
+  c.wide_ar2 = wide_ar2() ? 1 : 0;
+  c.bulk_min_ffn = ar_bulk_min(0);
+  c.bulk_min_attn = ar_bulk_min(1);
+  c.fuse_mask = ar_fuse_rs();
+  c.attn_elide = attn_elide();
+  c.draft_bulk_ffn = 32;
+  c.draft_bulk_attn = 0;
+  if (const char* e = getenv("DSGB10_DRAFT_AR_BULK")) {
+    int a = 0, b = 0;
+    const int got = sscanf(e, "%d,%d", &a, &b);
+    if (got == 1) b = a;
+    if (got >= 1) {
+      c.draft_bulk_ffn = a > 0 ? a : 0;
+      c.draft_bulk_attn = b > 0 ? b : 0;
+    }
+  }
+  c.pf_toa = (!getenv("DSGB10_PF_TOA") || atoi(getenv("DSGB10_PF_TOA")) != 0) ? 1 : 0;
+  c.wide_rows = wide_rows;
+  c.channel_cap = channel_cap;
+  c.pf_segment = pf_segment();
+  c.verified_publish = verified_publish();
+  return c;
+}
 
 }  // namespace model

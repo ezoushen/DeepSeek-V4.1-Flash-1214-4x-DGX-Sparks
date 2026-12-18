@@ -1187,6 +1187,21 @@ class Server {
     }
     const bool has_decoders = !rot_.empty();
     if (owner_.active) {
+      if (owner_.pair) {
+        auto it1 = reads_.end(), it2 = reads_.end();
+        for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+          if (it->serial == owner_.serial) it1 = it;
+          else if (it->serial == owner_.serial2) it2 = it;
+        }
+        if (it1 == reads_.end() || it2 == reads_.end())
+          die("serve: pair owner serials=%llu,%llu missing from reads_",
+              (unsigned long long)owner_.serial, (unsigned long long)owner_.serial2);
+        if (step_owner_pair(*it1, *it2, false)) {
+          settle(it2);
+          settle(it1);
+        }
+        return;
+      }
       auto it = reads_.begin();
       for (; it != reads_.end(); ++it)
         if (it->serial == owner_.serial) break;
@@ -1206,6 +1221,34 @@ class Server {
       if (chunk(*it, has_decoders)) settle(it);
       return;
     }
+    if (has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
+        rot_.size() >= 1 && rot_.size() <= 14) {
+      const auto it1 = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
+      if (pair_eligible(*it1)) {
+        const auto it2 = pick_second_for_pair(it1);
+        if (it2 != reads_.end() && pair_schedule_ok(it1->n + it2->n, (int)rot_.size())) {
+          it1->picked = ++ws_.picks;
+          it2->picked = ++ws_.picks;
+          owner_ = SliceOwner{};
+          owner_.active = true;
+          owner_.pair = true;
+          owner_.serial = it1->serial;
+          owner_.serial2 = it2->serial;
+          owner_.rows = it1->n;
+          owner_.rows2 = it2->n;
+          owner_.next_layer = 0;
+          owner_.end_layer = model::kLayers;
+          owner_.pc_last = true;
+          owner_.pc_fresh = true;
+          it1->t_chunk = it2->t_chunk = now_s();
+          if (step_owner_pair(*it1, *it2, false)) {
+            settle(it2);
+            settle(it1);
+          }
+          return;
+        }
+      }
+    }
     const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows(has_decoders));
     if (chunk(*it, has_decoders)) settle(it);
   }
@@ -1215,6 +1258,25 @@ class Server {
   void drain_owner_for_stop() {
     if (!owner_.active) return;
     owner_.cancelled = true;
+    if (owner_.pair) {
+      owner_.cancelled2 = true;
+      auto it1 = reads_.end(), it2 = reads_.end();
+      for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+        if (it->serial == owner_.serial) it1 = it;
+        else if (it->serial == owner_.serial2) it2 = it;
+      }
+      if (it1 == reads_.end() || it2 == reads_.end())
+        die("serve: stop drain missing pair owner serials=%llu,%llu",
+            (unsigned long long)owner_.serial, (unsigned long long)owner_.serial2);
+      while (owner_.active) {
+        if (step_owner_pair(*it1, *it2, true)) {
+          settle(it2);
+          settle(it1);
+          break;
+        }
+      }
+      return;
+    }
     auto it = reads_.begin();
     for (; it != reads_.end(); ++it)
       if (it->serial == owner_.serial) break;
@@ -1434,6 +1496,191 @@ class Server {
     return true;
   }
 
+  static int gap_trace_lvl() {
+    static const int v = getenv("DSGB10_GAP_TRACE") ? atoi(getenv("DSGB10_GAP_TRACE")) : 0;
+    return v;
+  }
+
+  // Frozen conservative lower bound (us) on an exact 10-layer prefill slice duration.
+  // Bins: [27,32), [32,48), [48,64), [64,96), [96,128) x lbeg in {0,10,20,30}.
+  // 0 = insufficient observations (never suppresses). Populated from P0 SLICE_TRACE.
+  static uint32_t ramp_slice_lower_us(int rows, int lbeg) {
+    if (rows < 27 || rows >= kReplay) return 0;
+    if (lbeg != 0 && lbeg != 10 && lbeg != 20 && lbeg != 30) return 0;
+    const int rbin = rows < 32 ? 0 : rows < 48 ? 1 : rows < 64 ? 2 : rows < 96 ? 3 : 4;
+    const int lbin = lbeg / 10;
+    // Populated from 9 C=16 ramp runs (3x trace_c16: prose, code, t1_think) as floor(min_us/500)*500 for n>=16.
+    // Verified 0/69 false suppressions in shadow replay (Arm A: 51/0, Arm B: 18/0).
+    static constexpr uint32_t kTable[5][4] = {
+        {22500, 21000, 20000, 22500},  // [27,32): n=57 per lbeg
+        {24500, 23000, 21500, 25000},  // [32,48): n=30 per lbeg
+        {32500, 31000, 32000, 33500},  // [48,64): n=45 per lbeg
+        {0, 0, 0, 0},                  // [64,96): n=0 (insufficient)
+        {0, 0, 0, 0},                  // [96,128): n=0 (insufficient)
+    };
+    return kTable[rbin][lbin];
+  }
+
+  bool pair_eligible(const Read& r) const {
+    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > 63 || r.n <= o_.small_rows) return false;
+    if (r.n > active_chunk_rows(true)) return false;
+    if (r.ced || r.resume || r.owns_images || r.replay_pending || !r.f.rq.spans.empty()) return false;
+    if (o_.snap_every > 0 && r.n >= o_.snap_every) return false;
+    return !Io::cancelled(r.f.rq);
+  }
+
+  std::list<Read>::iterator pick_second_for_pair(std::list<Read>::iterator it1) {
+    const uint64_t no = ws_.picks + 2;
+    const bool waited = (no % weave::kWaitedEvery) == 0;
+    auto best = reads_.end();
+    for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+      if (it == it1) continue;
+      if (best == reads_.end() || (waited ? it->picked < best->picked : (it->n - it->pos) < (best->n - best->pos)))
+        best = it;
+    }
+    if (best == reads_.end() || !pair_eligible(*best)) return reads_.end();
+    if (best->slot == it1->slot || best->f.rq.h.session_id == it1->f.rq.h.session_id) return reads_.end();
+    if (best->f.rq.glp != it1->f.rq.glp) return reads_.end();
+    if (it1->n + best->n > 126) return reads_.end();
+    return best;
+  }
+
+  // Conservative upper bound (us) for a paired prefill slice of `layers` (5 or 10) at total M.
+  // Calibrated above observed PAIR_TRACE maxima (M=50..62: 10L <=33.9, 5L <=17.1, term <=21.6 ms;
+  // M=65: 10L <=33.5, term <=36.1 ms; M=106..115: 10L <=44.0, 5L <=22.2, term <=27.6 ms).
+  static uint32_t pair_slice_upper_us(int M, int layers, bool terminal) {
+    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : 3;
+    static constexpr uint32_t k10[4] = {26000, 35000, 42000, 46000};
+    const uint32_t base = (layers == 10) ? k10[mbin] : (k10[mbin] * 55u) / 100u;
+    return base + (terminal ? 5000u : 0u);
+  }
+
+  uint32_t pair_budget_us(int S_eff) const {
+    const int sc = std::clamp(S_eff, 1, (int)model::ops::kMaxSess);
+    const uint32_t tail = model::batch_tail_us(sc, model::ops::spec_body(sc) + 1);
+    uint32_t age_us = 0;
+    const double old = oldest_live_decode_enqueue_s();
+    if (old > 0.0) {
+      const double age = (now_s() - old) * 1e6;
+      if (age > 0.0) age_us = (uint32_t)std::min(age, 90000.0);
+    }
+    const uint32_t used = tail + age_us;
+    return used < 90000u ? (90000u - used) : 0u;
+  }
+
+  bool pair_schedule_ok(int M, int S) const {
+    int visits = 0;
+    for (int L = 0; L < model::kLayers;) {
+      const bool can10 = (L + 10 <= model::kLayers);
+      const bool term10 = (L + 10 == model::kLayers);
+      const uint32_t b10 = pair_budget_us(term10 ? S + 2 : S);
+      const bool term5 = (L + 5 == model::kLayers);
+      const uint32_t b5 = pair_budget_us(term5 ? S + 2 : S);
+      if (can10 && b10 >= pair_slice_upper_us(M, 10, term10)) L += 10;
+      else if (b5 >= pair_slice_upper_us(M, 5, term5)) L += 5;
+      else return false;
+      ++visits;
+    }
+    return visits < 8;
+  }
+
+  bool step_owner_pair(Read& r1, Read& r2, bool draining_stop) {
+    Flight &f1 = r1.f, &f2 = r2.f;
+    Session* S1 = find(f1.rq.h.session_id);
+    Session* S2 = find(f2.rq.h.session_id);
+    if (!S1 || S1->slot != r1.slot || (int)S1->hist.size() != 0 ||
+        !S2 || S2->slot != r2.slot || (int)S2->hist.size() != 0)
+      die("serve: pair owner session mismatch");
+    if (Io::cancelled(f1.rq)) owner_.cancelled = true;
+    if (Io::cancelled(f2.rq)) owner_.cancelled2 = true;
+    const double now = now_s();
+    r1.idle_s += now - r1.t_chunk;
+    r2.idle_s += now - r2.t_chunk;
+    const int M = owner_.rows + owner_.rows2;
+    const int lbeg = owner_.next_layer;
+    int lend = owner_.end_layer;
+    if (!draining_stop) {
+      const int S = (int)rot_.size();
+      const bool can10 = (lbeg + 10 <= owner_.end_layer);
+      const bool term10 = (lbeg + 10 == owner_.end_layer);
+      if (can10 && pair_budget_us(term10 ? S + 2 : S) >= pair_slice_upper_us(M, 10, term10)) lend = lbeg + 10;
+      else lend = std::min(lbeg + 5, owner_.end_layer);
+      if (!rot_.empty() && pf_deadline_on()) {
+        const double old = oldest_live_decode_enqueue_s();
+        if (old > 0.0) {
+          deadline_.pending = true;
+          deadline_.oldest_enqueue_s = old;
+        }
+      }
+    }
+    const bool first_slice = (lbeg == 0);
+    const bool last_slice = (lend == owner_.end_layer);
+    Cmd c{};
+    c.op = kCmdPrefillPair;
+    c.slot = r1.slot;
+    c.rows = owner_.rows;
+    c.handle = S1->h;
+    c.sp = f1.sp;
+    c.slot2 = r2.slot;
+    c.rows2 = owner_.rows2;
+    c.handle2 = S2->h;
+    c.sp2 = f2.sp;
+    c.glp = f1.rq.glp;
+    c.pf_lbeg = lbeg;
+    c.pf_lend = lend;
+    c.flags = (last_slice && !owner_.cancelled ? kPfSample : 0) |
+              (last_slice && !owner_.cancelled2 ? kPfSample2 : 0) |
+              (first_slice ? kPfFresh : 0);
+    const bool sl_trace = gap_trace_lvl() > 0;
+    const double t_sl0 = sl_trace ? now_s() : 0.0;
+    uint64_t k0 = ~0ull, k1 = ~0ull;
+    {
+      WatchdogGuard wd_guard(wd_);
+      issue(c);
+      run_prefill_pair(m_, c, &k0, &k1);
+      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = 0;
+      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = 0;
+      m_.drain();
+      if (k0 != ~0ull && (r1.first.row[0].flags & model::ops::kSampNumerical)) {
+        std::fprintf(stderr, "ERROR: numerical corruption in paired terminal sample req=%llu\n", (unsigned long long)f1.rq.h.req_id);
+        owner_.cancelled = true;
+      }
+      if (k1 != ~0ull && (r2.first.row[0].flags & model::ops::kSampNumerical)) {
+        std::fprintf(stderr, "ERROR: numerical corruption in paired terminal sample req=%llu\n", (unsigned long long)f2.rq.h.req_id);
+        owner_.cancelled2 = true;
+      }
+    }
+    if (sl_trace) {
+      std::fprintf(stderr, "PAIR_TRACE ser=%llu,%llu M=%d+%d=%d lbeg=%d lend=%d S=%zu sl_ms=%.2f\n",
+                   (unsigned long long)r1.serial, (unsigned long long)r2.serial, owner_.rows, owner_.rows2, M,
+                   lbeg, lend, rot_.size(), (now_s() - t_sl0) * 1e3);
+    }
+    if (!last_slice) {
+      owner_.next_layer = lend;
+      if (!draining_stop) ws_.decode_due = true;
+      r1.t_chunk = r2.t_chunk = now_s();
+      return false;
+    }
+    const bool c1 = owner_.cancelled, c2 = owner_.cancelled2;
+    const auto &p1 = r1.prompt(), &p2 = r2.prompt();
+    ++r1.tu().chunks;
+    S1->w = std::max(S1->w, owner_.rows);
+    S1->hist.insert(S1->hist.end(), p1.begin(), p1.begin() + owner_.rows);
+    r1.pos = owner_.rows;
+    r1.replay_done = !c1;
+    r1.tu().pending = !c1;
+    ++r2.tu().chunks;
+    S2->w = std::max(S2->w, owner_.rows2);
+    S2->hist.insert(S2->hist.end(), p2.begin(), p2.begin() + owner_.rows2);
+    r2.pos = owner_.rows2;
+    r2.replay_done = !c2;
+    r2.tu().pending = false;
+    ws_.pf = {};
+    owner_ = SliceOwner{};
+    if (!draining_stop && !rot_.empty() && pf_deadline_on()) ws_.decode_due = true;
+    return true;
+  }
+
   // Execute one layer slice of the currently owned interruptible prefill piece.
   // Returns true when the read itself is finished (sampled, or finished-on-cancel) and ready to settle().
   bool step_owner(Read& r, bool draining_stop) {
@@ -1477,6 +1724,8 @@ class Server {
                 ((first_slice && owner_.pc_fresh) ? kPfFresh : 0);
       c.next = (last_slice && !owner_.cancelled) ? owner_.next_rows : 0;
     }
+    const bool sl_trace = gap_trace_lvl() > 0;
+    const double t_sl0 = sl_trace ? now_s() : 0.0;
     uint64_t k = ~0ull;
     {
       WatchdogGuard wd_guard(wd_);
@@ -1499,6 +1748,20 @@ class Server {
           }
         }
       }
+    }
+    if (sl_trace) {
+      const double sl_ms = (now_s() - t_sl0) * 1e3;
+      int compat = 0;
+      const int cr_lim = active_chunk_rows(!rot_.empty());
+      for (const Read& qrd : reads_) {
+        if (qrd.serial == r.serial) continue;
+        if (!qrd.ced && !qrd.resume && !qrd.owns_images && !qrd.replay_pending && !Io::cancelled(qrd.f.rq) &&
+            qrd.n - qrd.pos <= cr_lim) ++compat;
+      }
+      std::fprintf(stderr,
+                   "SLICE_TRACE req=%llu ser=%llu slot=%d n=%d q=%d pos=%d rows=%d lbeg=%d lend=%d ced=%d rep=%d S=%zu sl_ms=%.2f compat=%d\n",
+                   (unsigned long long)f.rq.h.req_id, (unsigned long long)r.serial, s, n, r.q, owner_.pos,
+                   owner_.rows, lbeg, lend, (int)owner_.ced, (int)owner_.replay, rot_.size(), sl_ms, compat);
     }
     if (!last_slice) {
       owner_.next_layer = lend;
@@ -2005,12 +2268,13 @@ class Server {
       const double dl_ref = deadline_.oldest_enqueue_s > 0.0 ? deadline_.oldest_enqueue_s : last_decode_out_s_;
       if (dl_ref > 0.0) {
         const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
-        const double slack_ms = 1e-3 * (double)(pf_target_us() - pf_guard_us()) - elapsed_ms;
+        const uint32_t budget_us = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0u;
+        const double slack_ms = 1e-3 * (double)budget_us - elapsed_ms;
         if (slack_ms <= 0.0) {
           rr = 1;
         } else {
           const uint32_t slack_us = (uint32_t)(slack_ms * 1000.0);
-          rr = std::min(rr, model::batch_resume_row_cap(1, rr, slack_us));
+          rr = slack_us == 0 ? 1 : std::min(rr, model::batch_resume_row_cap(1, rr, slack_us));
         }
       }
     }
@@ -2140,9 +2404,9 @@ class Server {
       rr[k] = vc > 1 ? vc : 1;
       tot_rr += rr[k];
     }
+    static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
     if (drafts) {
       static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
-      static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
       int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
       if (alloc_v7 && n >= 2) {
         uint32_t cap_us = model::batch_max_step_us(n);
@@ -2151,13 +2415,19 @@ class Server {
                                      : (owner_.active ? last_decode_out_s_ : 0.0);
         if ((owner_.active || use_dl) && dl_ref > 0.0) {
           const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
-          const double slack_ms = 1e-3 * (double)(pf_target_us() - pf_guard_us()) - elapsed_ms;
+          const uint32_t budget_us = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0u;
+          const double slack_ms = 1e-3 * (double)budget_us - elapsed_ms;
           if (slack_ms <= 0.0) {
             rows_cap = n;  // explicit mandatory R = S (0 would disable batch_resume_row_cap)
             cap_us = 0;
           } else {
             const uint32_t slack_us = (uint32_t)(slack_ms * 1000.0);
-            cap_us = cap_us > 0 ? std::min(cap_us, slack_us) : slack_us;
+            if (slack_us == 0) {
+              rows_cap = n;
+              cap_us = 0;
+            } else {
+              cap_us = cap_us > 0 ? std::min(cap_us, slack_us) : slack_us;
+            }
           }
         }
         if (cap_us > 0) rows_cap = model::batch_resume_row_cap(n, rows_cap, cap_us);
@@ -2194,6 +2464,67 @@ class Server {
       c.spec_gate = o_.spec_gate;
       std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     }
+    // Bet 1 (DSGB10_RAMP_SKIP_DRAFT): suppress unusable outgoing DSpark proposals on 1-step high-S ramp turns
+    // when the next exact prefill slice + first extra continuation row exceeds the decode deadline budget.
+    static const int ramp_mode = [] {
+      const char* v = getenv("DSGB10_RAMP_SKIP_DRAFT");
+      if (!v || !*v) return 2;
+      const int m = atoi(v);
+      return (m == 0 || m == 1 || m == 2) ? m : 0;
+    }();
+    static const bool ramp_shadow = getenv("DSGB10_RAMP_SHADOW") && atoi(getenv("DSGB10_RAMP_SHADOW")) != 0;
+    static const bool skip_zero = !getenv("DSGB10_DSPARK_SKIP_ZERO") || atoi(getenv("DSGB10_DSPARK_SKIP_ZERO")) != 0;
+    const CopyKnobs& kn = CopyKnobs::get();
+    if (drafts && (ramp_mode > 0 || ramp_shadow) && !o_.bgraph_check && skip_zero && planned_steps == 1 && n >= 10 &&
+        !turns && alloc_v7 && pf_deadline_on() && deadline_.pending && ws_.decode_due && pending_replay_serial_ == 0 &&
+        !(kn.on && kn.shared > 0)) {
+      char arm = 0;
+      int pf_rows = 0, pf_lbeg = -1;
+      if (owner_.active) {
+        if (!owner_.pair && !owner_.ced && !owner_.replay && !owner_.cancelled && !owner_.split_replay && owner_.pc_last &&
+            (owner_.next_layer == 10 || owner_.next_layer == 20 || owner_.next_layer == 30)) {
+          arm = 'A';
+          pf_rows = owner_.rows;
+          pf_lbeg = owner_.next_layer;
+        }
+      } else if ((ramp_mode == 2 || (ramp_shadow && ramp_mode == 0)) && (pf_slice_mask() & 1) && !reads_.empty() &&
+                 !pending_admission() && pf_due_first_on() && grace_until_ <= 0) {
+        const auto it = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
+        const bool may_pair = model::pf_segment() == 2 && reads_.size() >= 2 && rot_.size() <= 14 &&
+                              pair_eligible(*it) && pick_second_for_pair(it) != reads_.end();
+        if (!may_pair && !it->ced && !it->resume && !it->owns_images && !it->replay_pending && !Io::cancelled(it->f.rq) &&
+            it->n - it->pos <= active_chunk_rows(true)) {
+          arm = 'B';
+          pf_rows = it->n - it->pos;
+          pf_lbeg = 0;
+        }
+      }
+      if (arm != 0 && pf_rows >= 27 && pf_rows < kReplay && pf_rows > o_.small_rows) {
+        int next_S = 0;
+        for (int k = 0; k < n; ++k) {
+          if (std::min(e[k].max_new, e[k].limit - e[k].pos0) > rr[k] && !Io::cancelled(fl[k].rq)) ++next_S;
+        }
+        next_S = std::max(0, next_S - 1);  // conservative reserve for 1 unexpected stop
+        if (next_S >= 10) {
+          const uint32_t budget_us = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0u;
+          const uint32_t lower = ramp_slice_lower_us(pf_rows, pf_lbeg);
+          const uint32_t tail = model::batch_tail_us(next_S, model::ops::spec_body(next_S + 1) + 1);
+          const bool would_skip = lower > 0 && (uint64_t)lower + (uint64_t)tail > (uint64_t)budget_us + 1500u;
+          if (ramp_shadow) {
+            std::fprintf(stderr,
+                         "RAMP_SHADOW arm=%c mode=%d n=%d nextS=%d rows=%d lbeg=%d lower=%u tail=%u budget=%u skip=%d req0=%llu pos0=%d tot_rr=%d\n",
+                         arm, ramp_mode, n, next_S, pf_rows, pf_lbeg, lower, tail, budget_us, (int)would_skip,
+                         (unsigned long long)fl[0].rq.h.req_id, e[0].pos0, tot_rr);
+          } else if (would_skip) {
+            c.spec_drafts = 0;
+            if (gap_trace_lvl() > 0) {
+              std::fprintf(stderr, "RAMP_SKIP arm=%c n=%d nextS=%d rows=%d lbeg=%d lower=%u tail=%u budget=%u tot_rr=%d\n",
+                           arm, n, next_S, pf_rows, pf_lbeg, lower, tail, budget_us, tot_rr);
+            }
+          }
+        }
+      }
+    }
     const double t_dec = now_s();
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
@@ -2205,8 +2536,34 @@ class Server {
     // in flight until the run returns, so a request that arrives pauses the run for them as it does for a free slot.
     const bool early = end_early();
     const bool burst_on = tokens_burst_on();
+    struct EarlyEm {
+      bool active = false;
+      int row0 = 0;
+      int count = 0;
+      int rem = 0;
+    };
+    std::vector<EarlyEm> early_em(n);
+    const OnBatchEarly on_early = [&](uint64_t, int k, const model::SampleOut& o, int row0, int count) -> bool {
+      if (!burst_on || !drafts || cancel[k] || early_em[k].active) return false;
+      Flight& f = fl[k];
+      if (f.t_done > 0 || Io::cancelled(f.rq) || (f.rq.h.flags & fe::kFlagLogprobs)) return false;
+      if ((ctl & kCtlPause) != 0 || pending_admission()) return false;
+      if ((int)f.out.size() + count >= (int)f.rq.h.max_new_tokens) return false;
+      if (count < 1 || count > model::kMaxRows) return false;
+      int32_t tmp[model::kMaxRows];
+      for (int j = 0; j < count; ++j) {
+        const int32_t t = o.row[row0 + j].token;
+        if (stop_id(f, t)) return false;
+        tmp[j] = t;
+      }
+      tokens_burst(f.rq, tmp, count);
+      f.last_token_enqueue_s = now_s();
+      early_em[k] = {true, row0, count, count};
+      return true;
+    };
     std::vector<std::vector<int32_t>> bursts(n);
     auto flush_k = [&](int k) {
+      early_em[k].active = false;
       if (!bursts[k].empty()) {
         tokens_burst(fl[k].rq, bursts[k].data(), (int)bursts[k].size());
         fl[k].last_token_enqueue_s = now_s();
@@ -2224,6 +2581,26 @@ class Server {
       Flight& f = fl[k];
       samples[k].push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
+      const bool was_early = early_em[k].active && row >= early_em[k].row0 && row < early_em[k].row0 + early_em[k].count;
+      if (was_early) {
+        f.out.push_back(o.row[row].token);
+        if (--early_em[k].rem > 0) return;
+        early_em[k].active = false;
+        if (!cancel[k] && Io::cancelled(f.rq)) {
+          cancel[k] = 1;
+          m_.set_ctl(ctl |= 1u << e[k].slot);
+          if (early && f.t_done <= 0) end_now(k, f, fe::kCancelled);
+          return;
+        }
+        const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
+        if (!(ctl & kCtlPause) && grace_over && pending_admission() && (gone > 0 || admissible())) {
+          m_.set_ctl(ctl |= kCtlPause);
+        } else if (!(ctl & kCtlPause) && c.max_steps <= 0 && due()) {
+          m_.set_ctl(ctl |= kCtlPause);
+          woven = true;
+        }
+        return;
+      }
       if (cancel[k]) return;
       if (Io::cancelled(f.rq)) {  // its slot's bit: it ends after the step that reads it
         cancel[k] = 1;
@@ -2255,7 +2632,8 @@ class Server {
     std::vector<DecodeEnd> dend;
     SpecBatchStats st;
     if (drafts) {
-      dend = spec_batch_loop(m_, c, e, wd_, cb, &st, nullptr, 0, burst_on ? OnBatchFlush(flush_k) : OnBatchFlush());
+      dend = spec_batch_loop(m_, c, e, wd_, cb, &st, nullptr, 0, burst_on ? OnBatchFlush(flush_k) : OnBatchFlush(),
+                             burst_on ? on_early : OnBatchEarly());
       for (int k = 0; k < n; ++k) flush_k(k);
       for (int k = 0; k < n; ++k) end[k].sampled = dend[k].sampled, end[k].fed = dend[k].fed, end[k].why = dend[k].why;
     } else {
@@ -2345,8 +2723,11 @@ class Server {
   void sweep() {
     for (auto it = reads_.begin(); it != reads_.end();) {
       const auto cur = it++;
-      if (owner_.active && cur->serial == owner_.serial) {
-        if (Io::cancelled(cur->f.rq)) owner_.cancelled = true;
+      if (owner_.active && (cur->serial == owner_.serial || (owner_.pair && cur->serial == owner_.serial2))) {
+        if (Io::cancelled(cur->f.rq)) {
+          if (cur->serial == owner_.serial) owner_.cancelled = true;
+          else owner_.cancelled2 = true;
+        }
         continue;  // finish-on-cancel: hold read & live slot until started logical piece completes
       }
       if (Io::cancelled(cur->f.rq)) settle(cur);
@@ -2476,7 +2857,9 @@ class Server {
   DecodeDeadline deadline_{};
   struct SliceOwner {
     bool active = false;
+    bool pair = false;
     uint64_t serial = 0;
+    uint64_t serial2 = 0;
     bool replay = false;
     bool ced = false;
     bool split_replay = false;
@@ -2485,6 +2868,7 @@ class Server {
     bool pc_more = false;
     int pos = 0;
     int rows = 0;
+    int rows2 = 0;
     int next_rows = 0;
     int next_layer = 0;
     int end_layer = 0;
@@ -2492,6 +2876,7 @@ class Server {
     int32_t snaps[kMaxSnaps] = {};
     weave::Last pf_after{};
     bool cancelled = false;
+    bool cancelled2 = false;
   };
   SliceOwner owner_{};
   double last_decode_out_s_ = 0.0;
