@@ -12,8 +12,9 @@ vision_port="18950"
 image=spark-ds41f:1214
 export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Vision runs on rank 3 (gx10-3 over CX7); keep 4 GiB margin for vision/docling/crispasr bursts.
-export SESSION_MARGIN_GIB=4
+# Vision runs on rank 3 (gx10-3 over CX7); reinvest the +2 GiB/rank spark-attic carveout
+# into a 6 GiB margin so rank 3 stays >4 GiB free during vision/crispasr bursts with ~8.5 GiB hot KV.
+export SESSION_MARGIN_GIB=6
 export SLOTS=16 BIG_SLOTS=16 COPY_DRAFTS=0
 export ENGINE_EXTRA_ARGS="--prefill-rows 8192 --weave-rows 1024 --weave-ms 100 --glp $glp_vector --glp-model deepseek-v4.1-flash-weightless"
 
@@ -26,7 +27,7 @@ case "${1:-}" in
         if docker container inspect gx10-mia-vision >/dev/null 2>&1; then
             docker stop gx10-mia-vision >/dev/null 2>&1 || true
         fi
-        ssh -o BatchMode=yes "$vision_host" "
+        ssh -n -o BatchMode=yes "$vision_host" "
             set -euo pipefail
             if ! docker container inspect gx10-mia-vision >/dev/null 2>&1; then
                 docker create --name gx10-mia-vision --network host --gpus all \
@@ -58,7 +59,7 @@ case "${1:-}" in
                     docker stop "$container"
                 fi
             done
-            ssh -o BatchMode=yes "$vision_host" \
+            ssh -n -o BatchMode=yes "$vision_host" \
                 'if docker container inspect gx10-mia-vision >/dev/null 2>&1; then docker stop gx10-mia-vision; fi' || true
         fi
         ;;

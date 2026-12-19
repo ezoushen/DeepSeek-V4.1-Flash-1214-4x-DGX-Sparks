@@ -47,7 +47,7 @@ SW="$REPO/ds41f-4xgx10-switchless"
 
 # Build dsfront on rank 3 (has cargo-1.85 / rustc-1.85) in parallel with CUDA build
 rsync -az --delete --exclude target "$SW/frontend/" "${RUST_HOST}:~/mia-glp-frontend/"
-ssh -o BatchMode=yes "$RUST_HOST" \
+ssh -n -o BatchMode=yes "$RUST_HOST" \
     'cd ~/mia-glp-frontend && RUSTC=/usr/bin/rustc-1.85 /usr/bin/cargo-1.85 build --release --locked --offline' \
     > /tmp/dsfront_build.log 2>&1 &
 RUST_PID=$!
@@ -100,7 +100,7 @@ for h in local 100.127.251.2 192.168.100.216 100.127.247.2; do
     if [[ "$h" == local ]]; then
         sha256sum ~/dsgb10/service/bin/dsgb10_rank | awk '{print "rank0: " $1}'
     else
-        ssh -o BatchMode=yes "$h" 'sha256sum ~/dsgb10/service/bin/dsgb10_rank' | awk -v h="$h" '{print h ": " $1}'
+        ssh -n -o BatchMode=yes "$h" 'sha256sum ~/dsgb10/service/bin/dsgb10_rank' | awk -v h="$h" '{print h ": " $1}'
     fi
 done
 grep -E "PF_TOA|disk tier|session store:|glp:" ~/dsgb10/service/logs/rank.0.log | head -n 8

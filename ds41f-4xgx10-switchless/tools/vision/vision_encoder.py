@@ -19,6 +19,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+import ctypes
 import gc
 import hashlib
 import io
@@ -106,31 +107,69 @@ def log(*x):
     print(time.strftime("%H:%M:%S"), *x, flush=True)
 
 
+def _malloc_trim():
+    """Return free glibc heap arenas to the OS so idle RSS does not stay pinned after reloads."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def load():
     """ViT, aligner and the three delimiter vectors, bf16 on the GPU (the reference's dtypes)."""
-    global _model
+    global _model, _last
     if _model is not None:
+        _last = time.time()
         return _model
     from safetensors import safe_open
 
     t0 = time.time()
     idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
     want = [k for k in idx if k.startswith(("vision.", "aligner.", "image_"))]
-    sd = {}
-    for f in sorted({idx[k] for k in want}):
-        with safe_open(os.path.join(a.model, f), framework="pt", device="cpu") as h:
-            for k in want:
-                if idx[k] == f:
-                    sd[k] = h.get_tensor(k)
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device("cuda")  # as generate.py: the RoPE tables (get_vision_cos_sin) are made on it
     vit, aligner = ViT(args), Aligner(args)
-    vit.load_state_dict({k[len("vision."):]: v for k, v in sd.items() if k.startswith("vision.")}, strict=True)
-    aligner.load_state_dict({k[len("aligner."):]: v for k, v in sd.items() if k.startswith("aligner.")}, strict=True)
+    vit_sd = vit.state_dict()
+    aligner_sd = aligner.state_dict()
+    delim = {}
+    seen_vit, seen_aligner = set(), set()
+    by_file = {}
+    for k in want:
+        by_file.setdefault(idx[k], []).append(k)
+    # Stream one safetensors shard at a time directly onto CUDA so we never hold a duplicate
+    # ~1 GiB CPU state_dict copy alongside the GPU model on unified-memory GB10 nodes.
+    with torch.no_grad():
+        for f in sorted(by_file):
+            with safe_open(os.path.join(a.model, f), framework="pt", device="cuda") as h:
+                for k in by_file[f]:
+                    t = h.get_tensor(k)
+                    if k.startswith("vision."):
+                        sub = k[len("vision."):]
+                        if sub not in vit_sd:
+                            raise RuntimeError(f"unexpected vision key: {sub}")
+                        vit_sd[sub].copy_(t)
+                        seen_vit.add(sub)
+                    elif k.startswith("aligner."):
+                        sub = k[len("aligner."):]
+                        if sub not in aligner_sd:
+                            raise RuntimeError(f"unexpected aligner key: {sub}")
+                        aligner_sd[sub].copy_(t)
+                        seen_aligner.add(sub)
+                    elif k in ("image_start", "image_newline", "image_end"):
+                        delim[k] = t.to("cuda", torch.bfloat16)
+                    del t
+    missing_vit = set(vit_sd) - seen_vit
+    missing_aligner = set(aligner_sd) - seen_aligner
+    missing_delim = {"image_start", "image_newline", "image_end"} - set(delim)
+    if missing_vit or missing_aligner or missing_delim:
+        raise RuntimeError(f"missing vision keys: vit={missing_vit} aligner={missing_aligner} delim={missing_delim}")
     vit.eval(), aligner.eval()
-    delim = {k: sd[k].to("cuda", torch.bfloat16) for k in ("image_start", "image_newline", "image_end")}
     _model = (vit, aligner, delim)
-    log(f"loaded {len(sd)} tensors in {time.time() - t0:.1f} s; cuda allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
+    _last = time.time()
+    gc.collect()
+    torch.cuda.empty_cache()
+    _malloc_trim()
+    log(f"loaded {len(want)} tensors in {time.time() - t0:.1f} s; cuda allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
     return _model
 
 
@@ -347,7 +386,7 @@ def handle(req):
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
-    global _cache_bytes
+    global _cache_bytes, _last
     out, blobs = [], []
     encoded = False
     with _lock:
@@ -398,10 +437,12 @@ def handle(req):
                             _, evicted = _cache.popitem(last=False)
                             _cache_bytes -= len(evicted["blob"])
         finally:
+            _last = time.time()
             if encoded:
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+                _malloc_trim()
     return out, b"".join(blobs)
 
 
@@ -461,7 +502,9 @@ def unloader():
         with _lock:
             if _model is not None and time.time() - _last > a.idle_unload_s:
                 _model = None
+                gc.collect()
                 torch.cuda.empty_cache()
+                _malloc_trim()
                 log("idle: weights unloaded")
 
 
